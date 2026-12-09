@@ -1,261 +1,224 @@
+/*
+ * 借阅业务实现。阅读顺序：添加用户和资源 → 借阅 → 归还 → 库存与删除限制。
+ * 核心流程通过 LibraryStatus 返回结果，控制台和 Qt 可复用同一套规则。
+ */
 #include "Library.h"
-#include <iostream>
+#include "Book.h"
+#include "CollectionUtils.h"
+#include "ElectronicResource.h"
+#include "Magazine.h"
 #include <cstdio>
 #include <ctime>
-#include <algorithm>
 #include <limits>
 using namespace std;
 
-Library::Library() : nextUserId(1), nextBookId(1), nextRecordId(1) {
+// 匿名命名空间使日期辅助函数只在当前 cpp 内可见，避免与其他文件中的同名函数冲突。
+namespace {
+
+// 读取本机时间，转为 YYYY-MM-DD；tm_year 从 1900 起算，tm_mon 从 0 起算。
+string currentDate() {
+    const time_t now = time(nullptr);
+    const tm* local = localtime(&now);
+    if (!local) return "";
+
+    char buffer[11];
+    sprintf(buffer, "%04d-%02d-%02d",
+            1900 + local->tm_year, 1 + local->tm_mon, local->tm_mday);
+    return string(buffer);
 }
 
-// ==================== 日期工具 ====================
+// 把天数加到 tm_mday，再用 mktime 规范化，处理跨月、跨年。
+string addDays(const string& date, int days) {
+    int year, month, day;
+    if (sscanf(date.c_str(), "%d-%d-%d", &year, &month, &day) != 3) return date;
 
-string Library::getCurrentDate() {
-    time_t now = time(nullptr);
-    tm* ltm = localtime(&now);
-    char buf[11];
-    sprintf(buf, "%04d-%02d-%02d", 1900 + ltm->tm_year, 1 + ltm->tm_mon, ltm->tm_mday);
-    return string(buf);
+    tm value = {};
+    value.tm_year = year - 1900;
+    value.tm_mon = month - 1;
+    value.tm_mday = day + days;
+    mktime(&value);
+
+    char buffer[11];
+    sprintf(buffer, "%04d-%02d-%02d",
+            1900 + value.tm_year, 1 + value.tm_mon, value.tm_mday);
+    return string(buffer);
 }
 
-string Library::addDays(const string& date, int days) {
-    int y, m, d;
-    if (sscanf(date.c_str(), "%d-%d-%d", &y, &m, &d) != 3) return date;
+} // namespace
 
-    tm t = {};
-    t.tm_year = y - 1900;
-    t.tm_mon = m - 1;
-    t.tm_mday = d + days;
-    mktime(&t);
+// 成员初始化列表将三个编号计数器从 1 开始。
+Library::Library() : nextUserId(1), nextResourceId(1), nextRecordId(1) {}
 
-    char buf[11];
-    sprintf(buf, "%04d-%02d-%02d", 1900 + t.tm_year, 1 + t.tm_mon, t.tm_mday);
-    return string(buf);
+// 检查必填字段、上限和身份；这里只检查合法性，目前没有检查学号/工号重复。
+LibraryStatus Library::addUser(const string& username, const string& name, int maxBorrow,
+                               UserRole role) {
+    if (username.empty() || name.empty() || maxBorrow <= 0 ||
+        (role != UserRole::Student && role != UserRole::Teacher)) return LibraryStatus::InvalidInput;
+    // emplace_back 直接在 vector 末尾构造 User；后置 ++ 先用当前 ID，再更新计数器。
+    users.emplace_back(nextUserId++, username, name, maxBorrow, role);
+    return LibraryStatus::Success;
 }
 
-// ==================== 用户管理 ====================
-
-void Library::addUser(const string& username, const string& name, int maxBorrow) {
-    users.push_back(User(nextUserId++, username, name, maxBorrow));
-    cout << "[成功] 用户添加成功: " << name << endl;
+LibraryStatus Library::addUser(const string& username, const string& name, UserRole role) {
+    return addUser(username, name, User::defaultBorrowLimit(role), role);
 }
 
+// 先检查新数据及当前未还数量，再统一修改，避免降低上限后出现超额状态。
+LibraryStatus Library::updateUser(int userId, const string& name, UserRole role, int maxBorrow) {
+    User* user = findUser(userId);
+    if (!user) return LibraryStatus::NotFound;
+    if (name.empty() || maxBorrow <= 0 ||
+        (role != UserRole::Student && role != UserRole::Teacher)) return LibraryStatus::InvalidInput;
+    // 只统计未归还记录；历史已归还的记录不占用当前借阅额度。
+    int activeCount = 0;
+    for (const auto& record : records) {
+        if (record.getUserId() == userId && !record.isReturned()) ++activeCount;
+    }
+    if (maxBorrow < activeCount) return LibraryStatus::InvalidInput;
+    user->setName(name);
+    user->setRole(role);
+    user->setMaxBorrow(maxBorrow);
+    return LibraryStatus::Success;
+}
+
+// 借助函数模板完成顺序查找，时间复杂度 O(n)。返回指针由容器管理，不转移所有权。
 User* Library::findUser(int userId) {
-    for (auto& user : users) {
-        if (user.getId() == userId) return &user;
-    }
-    return nullptr;
+    return CollectionUtils::findById(users, userId);
 }
 
-void Library::listUsers() const {
-    if (users.empty()) {
-        cout << "暂无用户" << endl;
-        return;
-    }
-    cout << "===== 用户列表 =====" << endl;
-    for (const auto& user : users) {
-        user.display();
-    }
-    cout << "====================" << endl;
+const User* Library::findUser(int userId) const {
+    return CollectionUtils::findById(users, userId);
 }
 
-int Library::getUserCount() const { return users.size(); }
+int Library::getUserCount() const { return static_cast<int>(users.size()); }
 
-// ==================== 图书管理 ====================
+const vector<User>& Library::getUsers() const { return users; }
 
-void Library::addBook(const string& isbn, const string& title,
-                      const string& author, const string& publisher,
-                      int totalCopies) {
-    if (totalCopies <= 0 || title.empty() || !Book::isValidIsbn(isbn)) {
-        cout << "[错误] 名称、ISBN 或数量无效" << endl;
-        return;
+LibraryStatus Library::addBook(const string& isbn, const string& title,
+                               const string& author, const string& publisher,
+                               int totalCopies) {
+    if (title.empty() || author.empty() || publisher.empty() || totalCopies <= 0 ||
+        !Book::isValidIsbn(isbn)) {
+        return LibraryStatus::InvalidInput;
     }
-    books.push_back(Book(nextBookId++, isbn, title, author, publisher, totalCopies));
-    cout << "[成功] 图书添加成功: " << title << endl;
+    // 创建实际的 Book 对象，用 Resource 智能指针拥有它，再交给 vector。
+    // C++11 没有 std::make_unique，所以这里用 new 后立即放入 unique_ptr。
+    resources.push_back(unique_ptr<Resource>(
+        new Book(nextResourceId++, isbn, title, author, publisher, totalCopies)));
+    return LibraryStatus::Success;
 }
 
-Book* Library::findBook(int bookId) {
-    for (auto& book : books) {
-        if (book.getId() == bookId) return &book;
+// 杂志与图书共用资源容器，但构造的实际对象类型不同。
+LibraryStatus Library::addMagazine(const string& title, const string& issn,
+                                   const string& issue, const string& publisher,
+                                   int totalCopies) {
+    if (title.empty() || issn.empty() || issue.empty() || publisher.empty() || totalCopies <= 0) {
+        return LibraryStatus::InvalidInput;
     }
-    return nullptr;
+    resources.push_back(unique_ptr<Resource>(
+        new Magazine(nextResourceId++, title, issn, issue, publisher, totalCopies)));
+    return LibraryStatus::Success;
 }
 
-void Library::listBooks() const {
-    if (books.empty()) {
-        cout << "暂无图书" << endl;
-        return;
-    }
-    cout << "===== 图书列表 =====" << endl;
-    for (const auto& book : books) {
-        book.display();
-    }
-    cout << "====================" << endl;
-}
-
-int Library::getBookCount() const { return books.size(); }
-
-void Library::addMagazine(const string& title, const string& issn, const string& issue,
-                          const string& publisher, int totalCopies) {
-    if (title.empty() || issn.empty() || issue.empty() || totalCopies <= 0) {
-        cout << "[错误] 名称、ISSN、期号和数量不能为空或无效" << endl;
-        return;
-    }
-    magazines.emplace_back(nextBookId++, title, issn, issue, publisher, totalCopies);
-    cout << "[成功] 杂志添加成功: " << title << endl;
-}
-
-void Library::addElectronicResource(const string& title, const string& url,
-                                    const string& format, int licenses) {
+// licenses 保留兼容旧接口；电子资源通过虚函数声明不限库存。
+LibraryStatus Library::addElectronicResource(const string& title, const string& url,
+                                              const string& format, int licenses) {
     if (title.empty() || url.empty() || format.empty() || licenses <= 0) {
-        cout << "[错误] 名称、地址、格式和授权数量不能为空或无效" << endl;
-        return;
+        return LibraryStatus::InvalidInput;
     }
-    electronicResources.emplace_back(nextBookId++, title, url, format, licenses);
-    cout << "[成功] 电子资源添加成功: " << title << endl;
+    resources.push_back(unique_ptr<Resource>(
+        new ElectronicResource(nextResourceId++, title, url, format, licenses)));
+    return LibraryStatus::Success;
 }
 
 Resource* Library::findResource(int resourceId) {
-    for (auto& book : books) if (book.getId() == resourceId) return &book;
-    for (auto& magazine : magazines) if (magazine.getId() == resourceId) return &magazine;
-    for (auto& resource : electronicResources)
-        if (resource.getId() == resourceId) return &resource;
-    return nullptr;
+    return CollectionUtils::findById(resources, resourceId);
 }
 
-bool Library::displayResource(int resourceId) const {
-    for (const auto& book : books)
-        if (book.getId() == resourceId) { book.display(); return true; }
-    for (const auto& magazine : magazines)
-        if (magazine.getId() == resourceId) { magazine.display(); return true; }
-    for (const auto& resource : electronicResources)
-        if (resource.getId() == resourceId) { resource.display(); return true; }
-    cout << "[错误] 资源不存在" << endl;
-    return false;
+const Resource* Library::findResource(int resourceId) const {
+    return CollectionUtils::findById(resources, resourceId);
 }
 
-void Library::listResources() const {
-    if (getResourceCount() == 0) { cout << "暂无资源" << endl; return; }
-    for (const auto& book : books) book.display();
-    for (const auto& magazine : magazines) magazine.display();
-    for (const auto& resource : electronicResources) resource.display();
-}
+int Library::getResourceCount() const { return static_cast<int>(resources.size()); }
 
-int Library::getResourceCount() const {
-    return books.size() + magazines.size() + electronicResources.size();
-}
+const vector<unique_ptr<Resource>>& Library::getResources() const { return resources; }
 
-bool Library::changeResourceCopies(int resourceId, int change) {
+// 调整库存前先算出新总量，再委托 Resource 检查是否小于已借出量。
+LibraryStatus Library::changeResourceCopies(int resourceId, int change) {
     Resource* resource = findResource(resourceId);
-    if (!resource) { cout << "[错误] 资源不存在" << endl; return false; }
+    if (!resource) return LibraryStatus::NotFound;
+
+    // 先转为 long long 再加，避免 int 加法先溢出；确认范围后才转回 int。
     const long long total = static_cast<long long>(resource->getTotalCopies()) + change;
     if (total > numeric_limits<int>::max() || total < 0 ||
         !resource->setTotalCopies(static_cast<int>(total))) {
-        cout << "[错误] 总量不能为负、溢出或小于已借出数量" << endl;
-        return false;
+        return LibraryStatus::InvalidInput;
     }
-    cout << "[成功] 数量已更新" << endl;
-    return true;
+    return LibraryStatus::Success;
 }
 
-bool Library::removeResource(int resourceId) {
+// 不存在该资源的未归还记录时才允许删除；历史记录仍然保留。
+LibraryStatus Library::removeResource(int resourceId) {
     Resource* resource = findResource(resourceId);
-    if (!resource) { cout << "[错误] 资源不存在" << endl; return false; }
-    if (resource->getAvailableCopies() != resource->getTotalCopies()) {
-        cout << "[错误] 资源尚未全部归还，不能删除" << endl;
-        return false;
+    if (!resource) return LibraryStatus::NotFound;
+    // 不能通过库存判断电子资源是否借出，统一检查未归还记录。
+    bool inUse = false;
+    for (const auto& record : records) {
+        if (record.getResourceId() == resourceId && !record.isReturned()) inUse = true;
     }
-    books.erase(remove_if(books.begin(), books.end(), [resourceId](const Book& b) {
-        return b.getId() == resourceId;
-    }), books.end());
-    magazines.erase(remove_if(magazines.begin(), magazines.end(), [resourceId](const Magazine& m) {
-        return m.getId() == resourceId;
-    }), magazines.end());
-    electronicResources.erase(remove_if(electronicResources.begin(), electronicResources.end(),
-        [resourceId](const ElectronicResource& r) { return r.getId() == resourceId; }),
-        electronicResources.end());
-    cout << "[成功] 资源已删除" << endl;
-    return true;
+    if (inUse) {
+        return LibraryStatus::ResourceInUse;
+    }
+    // 删除容器里的 unique_ptr 会自动释放它拥有的派生资源，无需手动 delete。
+    CollectionUtils::eraseById(resources, resourceId);
+    return LibraryStatus::Success;
 }
 
-// ==================== 借阅管理 ====================
-// Library 依赖传入的 user 与 book 对象完成借阅操作。
-
-bool Library::borrowBook(User& user, Book& book) {
-    if (findUser(user.getId()) != &user || findBook(book.getId()) != &book) {
-        cout << "[错误] 用户或图书不属于本馆" << endl;
-        return false;
-    }
-    return borrowResource(user.getId(), book.getId());
-}
-
-bool Library::borrowResource(int userId, int resourceId) {
+// 答辩核心流程：找用户/资源 → 查库存 → 查额度 → 扣库存 → 生成记录。
+// 这里只操作内存；控制台退出或手动保存、Qt 操作成功后再由存储层写文件。
+LibraryStatus Library::borrowResource(int userId, int resourceId) {
     User* user = findUser(userId);
     Resource* resource = findResource(resourceId);
-    if (!user || !resource) {
-        cout << "[错误] 用户或资源不存在" << endl;
-        return false;
-    }
-    if (!resource->isAvailable()) {
-        cout << "[错误] 该资源已全部借出" << endl;
-        return false;
-    }
+    // 第一步：有任意编号不存在就结束，不继续操作空指针。
+    if (!user || !resource) return LibraryStatus::NotFound;
+    // 第二步：检查库存，三种资源通过共同的基类接口完成。
+    if (!resource->isAvailable()) return LibraryStatus::Unavailable;
 
-    int borrowCount = 0;
+    int activeCount = 0;
     for (const auto& record : records) {
-        if (record.getUserId() == user->getId() && !record.isReturned()) {
-            borrowCount++;
-        }
+        if (record.getUserId() == userId && !record.isReturned()) ++activeCount;
     }
-    if (borrowCount >= user->getMaxBorrow()) {
-        cout << "[错误] 用户借阅数量已达上限 (" << user->getMaxBorrow() << " 项)" << endl;
-        return false;
-    }
+    // 第三步：检查用户当前未还数量，达到上限时拒绝本次借阅。
+    if (activeCount >= user->getMaxBorrow()) return LibraryStatus::BorrowLimitReached;
 
-    string today = getCurrentDate();
-    string dueDate = addDays(today, 14);
-    records.push_back(BorrowRecord(nextRecordId++, user->getId(), resource->getId(), today, dueDate));
-    resource->borrow();
+    // 第四步：取得日期；实体资源扣库存，电子资源不限库存，仍走统一接口。
+    const string borrowedOn = currentDate();
+    if (borrowedOn.empty() || !resource->borrow()) return LibraryStatus::InvalidState;
 
-    cout << "[成功] 借阅成功！" << endl;
-    cout << "  用户: " << user->getName() << endl;
-    cout << "  资源: " << resource->getTitle() << endl;
-    cout << "  借阅日期: " << today << " | 应还日期: " << dueDate << endl;
-    return true;
+    // 第五步：创建独立记录；当前所有资源统一采用 14 天借期。
+    records.emplace_back(nextRecordId++, userId, resourceId,
+                         borrowedOn, addDays(borrowedOn, 14));
+    return LibraryStatus::Success;
 }
 
-bool Library::returnBook(int recordId) {
-    for (auto& record : records) {
-        if (record.getId() == recordId) {
-            if (record.isReturned()) {
-                cout << "[错误] 该记录已归还" << endl;
-                return false;
-            }
-            Resource* resource = findResource(record.getBookId());
-            if (!resource || !resource->returnBook()) {
-                cout << "[错误] 资源不存在或库存状态异常" << endl;
-                return false;
-            }
-            record.setReturnDate(getCurrentDate());
-            cout << "[成功] 归还成功！" << endl;
-            return true;
-        }
+// 按借阅记录 ID 归还，而不是只按资源 ID；否则无法区分同一资源的多次借阅。
+LibraryStatus Library::returnResource(int recordId) {
+    BorrowRecord* record = CollectionUtils::findById(records, recordId);
+    if (!record) return LibraryStatus::NotFound;
+    // 重复归还必须提前阻止，否则可借数量可能被多加一次。
+    if (record->isReturned()) return LibraryStatus::AlreadyReturned;
+
+    Resource* resource = findResource(record->getResourceId());
+    const string returnedOn = currentDate();
+    if (!resource || returnedOn.empty() || !resource->returnResource()) {
+        return LibraryStatus::InvalidState;
     }
-    cout << "[错误] 未找到借阅记录 ID: " << recordId << endl;
-    return false;
+
+    // 库存恢复成功后，记录才改为已归还并保存实际日期。
+    record->setReturnDate(returnedOn);
+    return LibraryStatus::Success;
 }
 
-void Library::listRecords() const {
-    if (records.empty()) {
-        cout << "暂无借阅记录" << endl;
-        return;
-    }
-    cout << "===== 借阅记录 =====" << endl;
-    for (const auto& record : records) {
-        record.display();
-    }
-    cout << "====================" << endl;
-}
+int Library::getRecordCount() const { return static_cast<int>(records.size()); }
 
-int Library::getRecordCount() const { return records.size(); }
+const vector<BorrowRecord>& Library::getRecords() const { return records; }

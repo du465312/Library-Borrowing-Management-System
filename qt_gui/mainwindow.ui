@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>MainWindow</class>
+ <widget class="QMainWindow" name="MainWindow">
+  <property name="geometry"><rect><x>0</x><y>0</y><width>1180</width><height>760</height></rect></property>
+  <property name="windowTitle"><string>图书馆借阅管理系统</string></property>
+  <widget class="QWidget" name="centralWidget">
+   <layout class="QVBoxLayout" name="mainLayout">
+    <item><widget class="QLabel" name="titleLabel">
+     <property name="text"><string>图书馆借阅管理系统</string></property>
+     <property name="alignment"><set>Qt::AlignCenter</set></property>
+    </widget></item>
+    <item><widget class="QTabWidget" name="mainTabs">
+     <widget class="QWidget" name="libraryTab"><attribute name="title"><string>图书借阅</string></attribute></widget>
+    </widget></item>
+   </layout>
+  </widget>
+  <widget class="QStatusBar" name="statusBar"/>
+ </widget>
+ <resources/>
+ <connections/>
+</ui>

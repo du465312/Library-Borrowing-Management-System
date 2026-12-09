@@ -12,6 +12,7 @@
 # CMake
 build/
 cmake-build-*/
+report_work/
 
 # IDE
 .vscode/
@@ -21,6 +22,12 @@ cmake-build-*/
 
 # Logs
 *.log
+
+# Runtime data
+library_data.txt
+sales_data.txt
+experiment456_test_data.txt
+*.pro.user
 
 # OS
 .DS_Store
